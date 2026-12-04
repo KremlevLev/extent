@@ -85,9 +85,13 @@ def prepare(work,teacher_dir,edu,c4,limit,context,windows,policy):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--work-dir',required=True);p.add_argument('--edu-validation',required=True);p.add_argument('--c4-validation',required=True)
+    p.add_argument('--work-dir',required=True);p.add_argument('--edu-validation');p.add_argument('--c4-validation')
+    p.add_argument('--device',choices=('cuda','xla'),default='cuda')
+    p.add_argument('--smoke',action='store_true',help='evaluate only source with the explicitly supplied small panel/task limits')
     p.add_argument('--max-hours',type=float,default=21);p.add_argument('--context',type=int,default=1024);p.add_argument('--windows',type=int,default=32);p.add_argument('--max-per-task',type=int,default=250)
     a=p.parse_args()
+    if bool(a.edu_validation)!=bool(a.c4_validation) or (a.device=='cuda' and not a.edu_validation):
+        p.error('supply both validation files, or use XLA with pinned HF validation files')
     if min(a.max_hours,a.windows,a.max_per_task)<=0 or a.context<2:raise ValueError('invalid budget')
     from filelock import FileLock
     from extent.weekend_storage_176 import disk_guard,create_ram_workspace,verify_owned
@@ -96,7 +100,10 @@ def main():
     from huggingface_hub import snapshot_download,hf_hub_download
     work=Path(a.work_dir).resolve();work.mkdir(parents=True,exist_ok=True);end=time.time()+a.max_hours*3600
     with FileLock(str(work/'server.lock'),timeout=0):
-        disk_guard(work,30);root=create_ram_workspace(work)
+        # Kaggle writes only reports and small benchmark inputs to working storage.
+        # Checkpoints and model weights are staged in the owned RAM workspace.
+        disk_guard(work, 2 if a.device == 'xla' else 30)
+        root=create_ram_workspace(work)
         policy=DownloadPolicy(root/'transport',deadline=end-900)
         os.environ.update(HF_HOME=str(root/'hf-cache'),HF_XET_CACHE=str(root/'xet'),TMPDIR=str(root/'tmp'),USE_TORCH='1',USE_TF='0',USE_FLAX='0')
         (root/'tmp').mkdir(exist_ok=True);notify('started; paired benchmarks')
@@ -116,11 +123,25 @@ def main():
                 else:os.environ['TMPDIR']=old_tmpdir
         except Exception as exc: print('status_bot_error',type(exc).__name__,flush=True)
         try:
-            edu_path=Path(a.edu_validation).resolve();c4_path=Path(a.c4_validation).resolve()
-            if edu_path.name!='validation.bin' or c4_path.name!='validation.bin':raise ValueError('expected corpus validation.bin files')
-            expected=json.loads((Path(__file__).parent/'results/EXP-176-source-reference.json').read_text())
-            if PackedCorpus(edu_path.parent).identity!=expected['corpus_identity']:raise ValueError('Edu corpus identity mismatch')
-            PackedCorpus(c4_path.parent)
+            if a.edu_validation:
+                edu_path=Path(a.edu_validation).resolve();c4_path=Path(a.c4_validation).resolve()
+                if edu_path.name!='validation.bin' or c4_path.name!='validation.bin':raise ValueError('expected corpus validation.bin files')
+                expected=json.loads((Path(__file__).parent/'results/EXP-176-source-reference.json').read_text())
+                if PackedCorpus(edu_path.parent).identity!=expected['corpus_identity']:raise ValueError('Edu corpus identity mismatch')
+                PackedCorpus(c4_path.parent)
+            else:
+                from extent.quality_172 import REVISION as data_revision
+                prefix='experiments/exp169-data-c4-edu600m-v1/'
+                def fetch(name):
+                    return Path(policy.call(hf_hub_download,repo_id=REPO,repo_type='dataset',
+                        revision=data_revision,filename=prefix+name,local_dir=str(root/'validation')))
+                inventory=json.loads(fetch('inventory.json').read_text())['files']
+                def panel(name):
+                    path=fetch(name)
+                    if digest(path)!=inventory[name]['sha256']:raise ValueError('validation SHA mismatch '+name)
+                    return path
+                edu_path=panel('data-pack-edu-600m/validation.bin')
+                c4_path=panel('data-pack/validation.bin')
             teacher_dir=root/'teacher'
             policy.call(snapshot_download,repo_id=TEACHER,revision=REVISION,local_dir=str(teacher_dir),allow_patterns=['*.json','*.safetensors','*.model','*.txt'],token=os.environ.get('HF_TOKEN'))
             prep_contract=dict(context=a.context,windows=a.windows,max_per_task=a.max_per_task,
@@ -134,18 +155,25 @@ def main():
             else:
                 panel_sha,job_sha=prepare(work,teacher_dir,edu_path,c4_path,a.max_per_task,a.context,a.windows,policy)
                 atomic(prep_path,dict(contract=prep_contract,panels_sha256=panel_sha,jobs_sha256=job_sha))
-            for index,(role,(filename,sha,revision)) in enumerate(CHECKPOINTS.items()):
+            checkpoints=list(CHECKPOINTS.items())[:1] if a.smoke else list(CHECKPOINTS.items())
+            for index,(role,(filename,sha,revision)) in enumerate(checkpoints):
                 if (work/'STOP').exists() or time.time()>end-900:break
                 local=Path(download_checkpoint(policy,hf_hub_download,deadline=end-900,stop_file=work/'STOP',repo_id=REPO,repo_type='dataset',filename=filename,revision=revision,local_dir=str(root/role),token=os.environ.get('HF_TOKEN')))
                 if digest(local)!=sha:raise ValueError('checkpoint SHA mismatch '+role)
-                duration=max(0.01,(end-900-time.time())/(len(CHECKPOINTS)-index)/3600)
+                duration=max(0.01,(end-900-time.time())/(len(checkpoints)-index)/3600)
                 cmd=[sys.executable,'-u','-m','engine_eval180','--work-dir',str(work/role),'--teacher-dir',str(teacher_dir),'--checkpoint',str(local),'--checkpoint-sha256',sha,'--panels',str(work/'panels.npz'),'--panels-sha256',panel_sha,'--jobs',str(work/'jobs.json'),'--jobs-sha256',job_sha,'--context',str(a.context),'--windows',str(a.windows),'--max-hours',str(duration),'--stop-file',str(work/'STOP'),'--status-file',str(work/'exp180-status.json'),'--role',role]
-                result=subprocess.run(cmd,check=False,timeout=max(1,end-300-time.time()))
-                report=work/role/'exp180.json';summary['roles'][role]=dict(returncode=result.returncode,report=str(report))
+                cmd.extend(['--device',a.device])
+                try:
+                    result=subprocess.run(cmd,check=False,timeout=max(1,end-900-time.time()))
+                    code=result.returncode
+                except subprocess.TimeoutExpired:
+                    code=124
+                report=work/role/'exp180.json';summary['roles'][role]=dict(returncode=code,report=str(report))
                 if report.exists():summary['roles'][role]['result']=json.loads(report.read_text())
                 atomic(work/'exp180-summary.json',summary)
-                if result.returncode:raise RuntimeError(role+' evaluation failed')
-            summary['status']='completed' if len(summary['roles'])==3 and all(x.get('result',{}).get('status')=='completed' for x in summary['roles'].values()) else 'partial'
+                if code==124:break
+                if code:raise RuntimeError(role+' evaluation failed')
+            summary['status']='completed' if len(summary['roles'])==len(checkpoints) and all(x.get('result',{}).get('status')=='completed' for x in summary['roles'].values()) else 'partial'
             atomic(work/'exp180-status.json',dict(status=summary['status'],contract=dict(experiment=180),branches={k:dict(step=len(v.get('result',{}).get('items',{}))) for k,v in summary['roles'].items()}))
             atomic(work/'exp180-summary.json',summary)
             try:

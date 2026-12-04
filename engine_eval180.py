@@ -47,11 +47,16 @@ def main():
     from torch.utils.checkpoint import checkpoint
     import types
     if a.device.startswith('cuda') and not torch.cuda.is_available():raise RuntimeError('CUDA unavailable')
+    if a.device=='xla':
+        import torch_xla
+        import torch_xla.runtime as xr
+        if xr.device_type()!='TPU':raise RuntimeError('PJRT TPU required')
+        a.device=str(torch_xla.device())
     work=Path(a.work_dir);work.mkdir(parents=True,exist_ok=True)
     teacher_files=sorted(p for p in Path(a.teacher_dir).iterdir() if p.is_file() and (p.suffix in ('.json','.safetensors','.model') or p.name in ('vocab.txt','merges.txt')))
     if not any(p.suffix=='.safetensors' for p in teacher_files):raise ValueError('teacher weights missing')
     teacher_identity={p.name:digest(p) for p in teacher_files}
-    contract=dict(checkpoint_sha256=a.checkpoint_sha256,panels_sha256=a.panels_sha256,jobs_sha256=a.jobs_sha256,context=a.context,windows=a.windows,tile=a.tile,teacher_identity=teacher_identity)
+    contract=dict(checkpoint_sha256=a.checkpoint_sha256,panels_sha256=a.panels_sha256,jobs_sha256=a.jobs_sha256,context=a.context,windows=a.windows,tile=a.tile,teacher_identity=teacher_identity,backend=a.device.split(':')[0])
     output=work/'exp180.json'
     state=json.loads(output.read_text()) if output.exists() else dict(contract=contract,status='running',items={})
     if state['contract']!=contract:raise ValueError('resume contract changed')
@@ -76,7 +81,7 @@ def main():
                 branches={a.role:dict(step=len(state['items']))},evaluation_counts=counts))
     state['status']='running';publish()
     try:
-        with torch.inference_mode():
+        with torch.no_grad():
             for name in sorted(panels.files):
                 data=panels[name]
                 if data.ndim!=1 or len(data)<a.context*a.windows:raise ValueError('short or invalid panel '+name)
@@ -102,11 +107,15 @@ def main():
                     ids,start=encode_pair(tokenizer,context,continuation)
                     if len(ids)-start>=a.context:raise ValueError('choice longer than context')
                     removed=max(0,len(ids)-a.context);ids=ids[removed:];start-=removed
+                    size=len(ids)
+                    if a.device.startswith('xla'):
+                        padded=min(a.context, 1 << (size-1).bit_length())
+                        ids=ids+[tokenizer.eos_token_id]*(padded-size)
                     tensor=torch.tensor([ids],dtype=torch.long,device=a.device)
                     th=teacher.model(input_ids=tensor,use_cache=False).last_hidden_state;sh=student.hidden(tensor)
-                    scores['teacher'].append(score_continuation(th,teacher.get_output_embeddings().weight,tensor,start,a.tile))
-                    scores['student'].append(score_continuation(sh,student.qwen.embed_tokens.weight,tensor,start,a.tile))
-                    lengths.append(len(ids)-start);truncations.append(removed)
+                    scores['teacher'].append(score_continuation(th[:,:size],teacher.get_output_embeddings().weight,tensor[:,:size],start,a.tile))
+                    scores['student'].append(score_continuation(sh[:,:size],student.qwen.embed_tokens.weight,tensor[:,:size],start,a.tile))
+                    lengths.append(size-start);truncations.append(removed)
                 state['items'][key]=dict(kind='choice',task=job['task'],subject=job.get('subject',''),truncated_context_tokens=truncations,
                     teacher=choice_result(scores['teacher'],job['norms'],job['gold']),student=choice_result(scores['student'],job['norms'],job['gold']))
                 publish()
