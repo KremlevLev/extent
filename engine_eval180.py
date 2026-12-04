@@ -51,7 +51,11 @@ def main():
         import torch_xla
         import torch_xla.runtime as xr
         if xr.device_type()!='TPU':raise RuntimeError('PJRT TPU required')
+        if xr.addressable_device_count()<2:raise RuntimeError('At least two addressable TPU devices required')
+        teacher_device=str(torch_xla.device(1))
         a.device=str(torch_xla.device())
+    else:
+        teacher_device=a.device
     work=Path(a.work_dir);work.mkdir(parents=True,exist_ok=True)
     teacher_files=sorted(p for p in Path(a.teacher_dir).iterdir() if p.is_file() and (p.suffix in ('.json','.safetensors','.model') or p.name in ('vocab.txt','merges.txt')))
     if not any(p.suffix=='.safetensors' for p in teacher_files):raise ValueError('teacher weights missing')
@@ -67,7 +71,7 @@ def main():
         for i,layer in enumerate(self.qwen.layers):h=self.block(h,layer,None if i in self.retained else self.mixers[str(i)],pos,rope)
         return self.qwen.norm(h)
     student.hidden=types.MethodType(hidden,student)
-    teacher=AutoModelForCausalLM.from_pretrained(a.teacher_dir,local_files_only=True,torch_dtype=torch.float32,attn_implementation='sdpa').to(a.device).eval()
+    teacher=AutoModelForCausalLM.from_pretrained(a.teacher_dir,local_files_only=True,torch_dtype=torch.float32,attn_implementation='sdpa').to(teacher_device).eval()
     tokenizer=AutoTokenizer.from_pretrained(a.teacher_dir,local_files_only=True,trust_remote_code=False)
     jobs=json.loads(Path(a.jobs).read_text(encoding='utf-8'))
     panels=np.load(a.panels,allow_pickle=False);end=time.monotonic()+a.max_hours*3600
@@ -90,10 +94,23 @@ def main():
                     if key in state['items']:continue
                     if time.monotonic()>=end or (work/'STOP').exists() or (a.stop_file and Path(a.stop_file).exists()):raise InterruptedError('deadline or STOP')
                     ids=torch.from_numpy(np.array(data[i*a.context:(i+1)*a.context],dtype=np.int64)[None]).to(a.device)
-                    th=teacher.model(input_ids=ids,use_cache=False).last_hidden_state
+                    teacher_ids=ids.cpu().to(teacher_device) if teacher_device!=a.device else ids
+                    th=teacher.model(input_ids=teacher_ids,use_cache=False).last_hidden_state
+                    if a.device.startswith('xla'):
+                        th=th.cpu()
                     sh=student.hidden(ids)
-                    result=ce_kl(sh,th,student.qwen.embed_tokens.weight,teacher.get_output_embeddings().weight,ids,tile=a.tile)
-                    teacher_result=ce_kl(th,th,teacher.get_output_embeddings().weight,teacher.get_output_embeddings().weight,ids,tile=a.tile)
+                    if a.device.startswith('xla'):
+                        sh=sh.cpu()
+                        # The two vocabulary heads and KL are evaluated on host RAM.
+                        student_head=student.qwen.embed_tokens.weight.cpu()
+                        teacher_head=teacher.get_output_embeddings().weight.cpu()
+                        metric_ids=ids.cpu()
+                    else:
+                        student_head=student.qwen.embed_tokens.weight
+                        teacher_head=teacher.get_output_embeddings().weight
+                        metric_ids=ids
+                    result=ce_kl(sh,th,student_head,teacher_head,metric_ids,tile=a.tile)
+                    teacher_result=ce_kl(th,th,teacher_head,teacher_head,metric_ids,tile=a.tile)
                     state['items'][key]=dict(panel=name,window=i,student=result,teacher=teacher_result)
                     publish()
             from extent.quality_benchmark_156 import encode_pair
@@ -112,8 +129,9 @@ def main():
                         padded=min(a.context, 1 << (size-1).bit_length())
                         ids=ids+[tokenizer.eos_token_id]*(padded-size)
                     tensor=torch.tensor([ids],dtype=torch.long,device=a.device)
-                    th=teacher.model(input_ids=tensor,use_cache=False).last_hidden_state;sh=student.hidden(tensor)
-                    scores['teacher'].append(score_continuation(th[:,:size],teacher.get_output_embeddings().weight,tensor[:,:size],start,a.tile))
+                    teacher_tensor=tensor.cpu().to(teacher_device) if teacher_device!=a.device else tensor
+                    th=teacher.model(input_ids=teacher_tensor,use_cache=False).last_hidden_state;sh=student.hidden(tensor)
+                    scores['teacher'].append(score_continuation(th[:,:size],teacher.get_output_embeddings().weight,teacher_tensor[:,:size],start,a.tile))
                     scores['student'].append(score_continuation(sh[:,:size],student.qwen.embed_tokens.weight,tensor[:,:size],start,a.tile))
                     lengths.append(size-start);truncations.append(removed)
                 state['items'][key]=dict(kind='choice',task=job['task'],subject=job.get('subject',''),truncated_context_tokens=truncations,
