@@ -131,4 +131,6 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    result = main()
+    if result.get('status') == 'failed':
+        raise SystemExit(1)
