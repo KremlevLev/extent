@@ -1,0 +1,12 @@
+{
+  "run_id": "replace-with-unique-id",
+  "resume": false,
+  "work_dir": "/dev/shm/extent-tpu-campaign",
+  "output_dir": "/kaggle/working/extent-results",
+  "hours": 9,
+  "save_reserve_minutes": 18,
+  "branches": [
+    {"arm": "ce", "batch": 8, "steps": 64},
+    {"arm": "mixed", "batch": 8, "steps": 64}
+  ]
+}

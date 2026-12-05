@@ -14,7 +14,7 @@ from engine_tpu173 import environment, prepare, wait_child
 from extent.broad_corpus import digest_file, write_json
 
 
-PREFIX = "experiments/exp175-objective-diagnostic-v1"
+PREFIX = os.environ.get("EXTENT_TPU_CAMPAIGN_PREFIX", "experiments/exp175-objective-diagnostic-v1")
 CONTEXT = 1024
 EFFECTIVE = 16
 INPUTS = CONTEXT * EFFECTIVE
