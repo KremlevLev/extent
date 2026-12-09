@@ -191,7 +191,29 @@ def upload_worker(args, root):
     write_json(Path(args.result), dict(status="verified", remote=meta))
 
 
-def worker(args, root, work):
+def continuation_adam(model, saved, *, reset=False, verify=False):
+    import torch
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-6, betas=(.9, .95), eps=1e-8,
+                                 weight_decay=0., fused=True)
+    if reset:
+        return optimizer
+    state = dict(saved, param_groups=[dict(group, fused=True, foreach=False)
+                                     for group in saved["param_groups"]])
+    optimizer.load_state_dict(state)
+    if verify:
+        for param in model.parameters():
+            state = optimizer.state.get(param, {})
+            if ("step" not in state or any(
+                    key not in state or state[key].shape != param.shape or state[key].dtype != param.dtype
+                    for key in ("exp_avg", "exp_avg_sq"))):
+                raise ValueError("Saved Adam moment coverage, shape or dtype differs")
+        for group in optimizer.param_groups:
+            group.update(lr=1e-6, betas=(.9, .95), eps=1e-8, weight_decay=0.)
+    return optimizer
+
+
+def worker(args, root, work, *, comparison=None):
     import numpy as np
     import torch
     import transformers
@@ -206,7 +228,8 @@ def worker(args, root, work):
         raise ValueError("Use torch2.11.0 and transformers4.57.1")
     result_path = Path(args.result)
     report = dict(status="preflight", contract={"experiment": 176, "format": "torch-full-ce-v1"}, branches={})
-    write_json(result_path, report)
+    if comparison is None or not result_path.exists():
+        write_json(result_path, report)
     free, total = torch.cuda.mem_get_info()
     budget = min(args.memory_gib * 2**30, free - 5 * 2**30)
     if budget < 40 * 2**30:
@@ -215,37 +238,69 @@ def worker(args, root, work):
     torch.set_float32_matmul_precision("highest")
     reference = json.loads(REFERENCE.read_text())
     expected = contract(reference)
-    saved = torch.load(root / "CURRENT.pt", map_location="cpu", mmap=True, weights_only=True)
-    if not compatible_contract(saved["contract"], expected):
+    current = root / "CURRENT.pt"
+    fresh = comparison is not None and not current.exists()
+    saved = torch.load(comparison["source"] if fresh else current,
+                       map_location="cpu", mmap=True, weights_only=True)
+    source_step = SOURCE_STEP
+    source_cursor = reference["cursor"]
+    expected_nll = reference["expected_validation_nll"]
+    branch_name = "FULL-CE"
+    c4 = None
+    if comparison is not None:
+        source_step, source_cursor = comparison["source_step"], comparison["source_cursor"]
+        expected_nll = comparison["source_nll"]
+        expected = comparison["contract"]
+        branch_name = comparison["arm"].upper()
+        if fresh and (saved["step"], saved["cursor"]) != (source_step, source_cursor):
+            raise ValueError("Pinned source step or cursor differs")
+        if not fresh and saved["contract"] != expected:
+            raise ValueError("Adam arm resume contract differs")
+        if not source_step <= saved["step"] <= comparison["target_step"]:
+            raise ValueError("Adam arm step outside its planned range")
+        c4 = PackedCorpus(comparison["c4"])
+        if c4.identity != expected["c4_identity"]:
+            raise ValueError("C4 evaluation corpus differs")
+    elif not compatible_contract(saved["contract"], expected):
         raise ValueError("CURRENT contract differs")
-    model = FullStudent(load_config(root / "config"), backend=args.backend)
+    config = comparison["config"] if comparison is not None else root / "config"
+    model = FullStudent(load_config(config), backend=args.backend)
     model.load_state_dict(saved["model"], strict=True, assign=True)
     model.to("cuda")
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-6, betas=(.9, .95), eps=1e-8,
-                                 weight_decay=0., fused=True)
-    for group in saved["optimizer"]["param_groups"]:
-        group.update(fused=True, foreach=False)
-    optimizer.load_state_dict(saved["optimizer"])
+    reset_adam = fresh and comparison["arm"] == "reset"
+    optimizer = continuation_adam(model, None if reset_adam else saved["optimizer"],
+                                  reset=reset_adam, verify=comparison is not None)
+    if comparison is not None:
+        report["initial_adam_parameter_states"] = len(optimizer.state)
+        report["initial_adam_step"] = int(next(iter(optimizer.state.values()))["step"]) if optimizer.state else 0
     step, cursor = int(saved["step"]), int(saved["cursor"])
-    if cursor != reference["cursor"] + (step - SOURCE_STEP) * INPUTS:
+    if cursor != source_cursor + (step - source_step) * INPUTS:
         raise ValueError("CURRENT cursor is inconsistent")
     del saved
-    corpus = PackedCorpus(root / "corpus")
+    corpus = PackedCorpus(comparison["corpus"] if comparison else root / "corpus")
     if corpus.identity != reference["corpus_identity"]:
         raise ValueError("Wrong training corpus")
     report.update(contract=expected, physical_batch=args.batch, backend=args.backend,
                   gpu=torch.cuda.get_device_name(), allocated_budget_bytes=int(budget), pending_slots=["CURRENT"],
                   trainable_parameters=sum(p.numel() for p in model.parameters()))
-    branch = dict(step=step, source_step=SOURCE_STEP, accepted_input_tokens=(step - SOURCE_STEP) * INPUTS,
+    branch = dict(step=step, source_step=source_step, accepted_input_tokens=(step - source_step) * INPUTS,
                   selected_batch=args.batch, history=[], evaluations=[])
-    previous_path = work / "previous176.json"
+    previous_path = result_path if comparison else work / "previous176.json"
     if previous_path.exists():
-        previous = json.loads(previous_path.read_text()).get("branches", {}).get("FULL-CE", {})
+        previous_report = json.loads(previous_path.read_text())
+        previous = previous_report.get("branches", {}).get(branch_name, {})
+        if comparison is not None:
+            if "remote" in previous_report:
+                report["remote"] = previous_report["remote"]
+                branch["durable_step"] = report["remote"]["step"]
+            if current.exists():
+                report["local_checkpoint_step"] = step
+                branch["local_checkpoint_step"] = step
         restored_history = history_at_checkpoint(previous, step)
         branch["history"] = restored_history["history"]
         branch["evaluations"] = restored_history["evaluations"]
         report["uncheckpointed_previous_updates_excluded"] = restored_history["excluded_updates"]
-    report["branches"]["FULL-CE"] = branch
+    report["branches"][branch_name] = branch
     write_json(result_path, report)
     started = last_save = time.monotonic()
     origin = step
@@ -254,14 +309,14 @@ def worker(args, root, work):
     def autocast():
         return torch.autocast("cuda", dtype=torch.bfloat16)
 
-    def batch(at, count, split="train"):
-        values = corpus.arrays[split]
+    def batch(at, count, split="train", dataset=corpus):
+        values = dataset.arrays[split]
         end = at + count * CONTEXT
         if end > len(values):
             raise EOFError("Fresh corpus exhausted")
         return torch.from_numpy(np.array(values[at:end], dtype=np.int64).reshape(count, CONTEXT)).to("cuda")
 
-    def evaluate(count, label):
+    def evaluate(count, label, dataset=corpus):
         values = []
         model.eval()
         with torch.no_grad(), autocast():
@@ -269,15 +324,18 @@ def worker(args, root, work):
                 if (work / "FAST_STOP").exists():
                     model.train()
                     return None
-                values.append(float(model(batch(index * CONTEXT, 1, "validation"))))
+                values.append(float(model(batch(index * CONTEXT, 1, "validation", dataset))))
         model.train()
         row = dict(step=step, label=label, windows=count, nll=float(np.mean(values)), per_window_nll=values)
         if not math.isfinite(row["nll"]):
             raise FloatingPointError("Nonfinite validation NLL")
         branch["evaluations"].append(row)
-        branch.update(last_validation_nll=row["nll"], validation_windows=count, validation_step=step)
+        if dataset is c4:
+            branch.update(last_c4_nll=row["nll"], last_c4_step=step)
+        else:
+            branch.update(last_validation_nll=row["nll"], validation_windows=count, validation_step=step)
         write_json(result_path, report)
-        print("EXP176 validation", label, "step", step, "NLL", row["nll"], flush=True)
+        print(branch_name, "validation", label, "step", step, "NLL", row["nll"], flush=True)
         return row
 
     def update(at, capture_precision=False):
@@ -327,6 +385,15 @@ def worker(args, root, work):
         return loss_sum, float(norm), phases
 
     def snapshot():
+        if comparison is not None:
+            from extent.weekend_storage_176 import check_ram_growth, host_available
+            import shutil
+            shared = root.parent
+            used = check_ram_growth(shared)
+            size = Path(comparison["source"]).stat().st_size
+            if (used + size > 120 * 2**30 or shutil.disk_usage(shared).free < size + 5 * 2**30
+                    or host_available() < size + 48 * 2**30):
+                raise OSError("Insufficient RAM for atomic checkpoint")
         file = save_current(root, dict(version=1, contract=expected, step=step, cursor=cursor,
                                        model=model.state_dict(), optimizer=optimizer.state_dict()))
         branch["local_checkpoint_step"] = step
@@ -357,15 +424,15 @@ def worker(args, root, work):
             report.update(status="requested_stop", accepted_updates=0)
             write_json(result_path, report)
             return
-        if step == SOURCE_STEP:
+        if step == SOURCE_STEP and comparison is None:
             delta = np.array(replay["per_window_nll"]) - np.array(reference["validation_window_ce"][:4])
             if abs(delta.mean()) > .02 or np.max(np.abs(delta)) > .08:
                 raise ValueError("Ported EXP175 source NLL differs")
         times = []
         torch.cuda.reset_peak_memory_stats()
-        for _ in range(3):
+        for index in range(3):
             before = time.monotonic()
-            loss, _, phases = update(cursor, capture_precision=not times)
+            loss, _, phases = update(cursor + (index * INPUTS if comparison else 0), capture_precision=not times)
             times.append(time.monotonic() - before)
         report.update(status="measured", finite=math.isfinite(loss), accepted_updates=0,
                       engineering_input_presentations=3 * INPUTS,
@@ -382,13 +449,20 @@ def worker(args, root, work):
         report["status"] = "fast_paused"
         write_json(result_path, report)
         return
-    if step == SOURCE_STEP and abs(initial["nll"] - reference["expected_validation_nll"]) > .02:
+    if step == source_step and abs(initial["nll"] - expected_nll) > .02:
         raise ValueError("Expanded source replay differs; training not started")
+    if comparison is not None:
+        if evaluate(128, "c4_initial", c4) is None:
+            report["status"] = "fast_paused"
+            write_json(result_path, report)
+            return
     report["status"] = "running"
     write_json(result_path, report)
     try:
         while time.time() < args.deadline - args.save_reserve_minutes * 60:
             if (work / "STOP").exists() or (work / "FAST_STOP").exists():
+                break
+            if comparison is not None and step >= comparison["target_step"]:
                 break
             if cursor + INPUTS > len(corpus.arrays["train"]):
                 report["status"] = "corpus_exhausted"
@@ -404,7 +478,7 @@ def worker(args, root, work):
             seconds = time.monotonic() - begin
             step += 1
             cursor += INPUTS
-            branch.update(step=step, accepted_input_tokens=(step - SOURCE_STEP) * INPUTS)
+            branch.update(step=step, accepted_input_tokens=(step - source_step) * INPUTS)
             branch["invocation_input_tokens"] = (step - origin) * INPUTS
             branch["history"].append(dict(step=step, ce=loss, loss=loss, lr=1e-6,
                                           seconds=seconds, grad_norm=norm, input_tokens_per_second=INPUTS / seconds,
@@ -418,22 +492,28 @@ def worker(args, root, work):
                 write_json(result_path, report)
                 print("EXP176 step", step, "new_inputs", branch["accepted_input_tokens"],
                       "CE", loss, "loop_tok/s", round(branch["loop_tokens_per_second"]), flush=True)
-            if step % 512 == 0:
+            if (step - (source_step if comparison else 0)) % 512 == 0:
                 evaluate(128, "periodic")
-            if step == origin + 1 or time.monotonic() - last_save > 1800:
+                if comparison:
+                    evaluate(128, "c4_periodic", c4)
+            if (comparison is None or step < comparison["target_step"]) and (step == origin + 1 or time.monotonic() - last_save > 1800):
                 snapshot()
                 last_save = time.monotonic()
         if report["status"] not in ("corpus_exhausted", "storage_limit"):
             report["status"] = "fast_paused" if (work / "FAST_STOP").exists() else "deadline_partial"
             if (work / "STOP").exists():
                 report["status"] = "stopped"
+        if comparison and step == comparison["target_step"] and report["status"] == "deadline_partial":
+            report["status"] = "matched_complete"
         if report["status"] != "fast_paused":
             evaluate(128, "final")
+            if comparison:
+                evaluate(128, "c4_final", c4)
     except BaseException as exc:
         report.update(status="failed", error_type=type(exc).__name__, error=str(exc)[:600])
         raise
     finally:
-        if checkpoint_safe:
+        if checkpoint_safe and (comparison is None or step > source_step):
             snapshot()
         else:
             report["previous_current_retained"] = True

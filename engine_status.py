@@ -153,6 +153,8 @@ def format_report(alias,report,modified,active=None,cached=False,now=None):
                 lines.append(f"Train CE: {short(history[-1].get('ce'), 5)}; LR: {short(history[-1].get('lr'), 6)}")
             if number(row.get('last_validation_nll')):
                 lines.append(f"NLL Edu: {row['last_validation_nll']:.5f} @ {row.get('validation_step')}; окон={row.get('validation_windows')}")
+            if exp == "RTX-Adam2502" and number(row.get("last_c4_nll")):
+                lines.append(f"NLL C4: {row['last_c4_nll']:.5f} @ {row.get('last_c4_step')}")
             if history:
                 lines.append(f"Скорость обновления: {short(history[-1].get('input_tokens_per_second'), 0)} ток/с")
             if number(row.get('loop_tokens_per_second')):
